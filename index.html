@@ -9,6 +9,10 @@
     textarea { box-sizing: border-box; display: block; width: 100%; margin: .5rem 0; padding: .5rem; font: inherit; }
     button { padding: .4rem .8rem; font: inherit; }
     pre { white-space: pre-wrap; }
+    #notice { margin: 1rem 0; padding: .5rem .75rem; border-left: .25rem solid #9ca3af; }
+    #notice.warning { border-color: #d97706; background: #fffbeb; }
+    #notice.error { border-color: #dc2626; background: #fef2f2; }
+    #draft { margin: 0; padding: .5rem .75rem; background: #f3f4f6; font: inherit; }
   </style>
 </head>
 <body>
@@ -18,18 +22,77 @@
     <textarea id="message" rows="4"></textarea>
     <button type="submit">Разобрать заявку</button>
   </form>
-  <pre id="result" aria-live="polite"></pre>
+  <div aria-live="polite">
+    <p id="notice" hidden></p>
+    <section id="result" hidden>
+      <p>Тема: <strong id="topic"></strong></p>
+      <p>Черновик ответа (проверьте перед отправкой клиенту):</p>
+      <pre id="draft"></pre>
+    </section>
+  </div>
   <script type="module">
+    const TOPIC_LABELS = { delivery: "Доставка", pricing: "Цены и стоимость", other: "Другое" };
+    const REQUEST_TIMEOUT_MS = 10_000;
+
     const form = document.querySelector("form");
+    const message = document.querySelector("#message");
+    const button = form.querySelector("button");
+    const notice = document.querySelector("#notice");
     const result = document.querySelector("#result");
+    const topic = document.querySelector("#topic");
+    const draft = document.querySelector("#draft");
+    let lastRequestId = 0;
+
+    // Каждый вызов перерисовывает всё: старый черновик не может остаться на экране.
+    function render({ kind = "", text = "", reply = null }) {
+      notice.hidden = !text;
+      notice.className = kind;
+      notice.textContent = text;
+      result.hidden = !reply;
+      topic.textContent = reply ? (TOPIC_LABELS[reply.topic] ?? reply.topic) : "";
+      draft.textContent = reply ? reply.draft : "";
+    }
+
+    function renderResponse(httpStatus, data) {
+      if (httpStatus === 200 && data?.status === "ready") {
+        render({ reply: data });
+      } else if (httpStatus === 200 && data?.status === "manual_review") {
+        render({ kind: "warning", text: "AI не смог разобрать заявку. Определите тему и подготовьте ответ вручную." });
+      } else if (httpStatus === 400) {
+        render({ kind: "error", text: "Введите текст заявки." });
+      } else if (httpStatus === 413) {
+        render({ kind: "error", text: "Текст заявки слишком длинный. Сократите его и попробуйте снова." });
+      } else {
+        render({ kind: "error", text: `Не удалось получить результат (HTTP ${httpStatus}). Попробуйте ещё раз.` });
+      }
+    }
+
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
-      const reply = await fetch("/api/triage", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: document.querySelector("#message").value }),
-      });
-      result.textContent = JSON.stringify(await reply.json(), null, 2);
+      // Ответ показываем, только если он относится к последнему запросу.
+      const requestId = ++lastRequestId;
+      button.disabled = true;
+      render({ text: "Разбираю заявку…" });
+      try {
+        const response = await fetch("/api/triage", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: message.value }),
+          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        });
+        const data = await response.json().catch(() => null);
+        if (requestId === lastRequestId) renderResponse(response.status, data);
+      } catch (error) {
+        if (requestId !== lastRequestId) return;
+        render({
+          kind: "error",
+          text: error.name === "TimeoutError"
+            ? "Сервер не ответил вовремя. Попробуйте ещё раз."
+            : "Нет связи с сервером. Проверьте, что он запущен, и попробуйте ещё раз.",
+        });
+      } finally {
+        if (requestId === lastRequestId) button.disabled = false;
+      }
     });
   </script>
 </body>
